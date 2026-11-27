@@ -32,6 +32,9 @@ class PppoeReconnectTests(unittest.TestCase):
         self.fail_schedule = False
         self.fail_activate = False
         self.timer_active = False
+        self.ddns_timer_active = True
+        self.ddns_service_active = False
+        self.fail_ddns_start = False
         self.command = patch.object(reconnect, "_command", side_effect=self.run_command).start()
         self.addCleanup(patch.stopall)
 
@@ -54,6 +57,23 @@ class PppoeReconnectTests(unittest.TestCase):
             for key, value in zip(argv[5::2], argv[6::2]):
                 self.assertIn(key, reconnect.PROPERTIES[1:])
                 self.profiles[uuid][reconnect.PROPERTIES.index(key)] = int(value)
+            return ""
+        if argv == ["systemctl", "is-active", "server-gui-ddns.timer"]:
+            return "active" if self.ddns_timer_active else "inactive"
+        if argv == ["systemctl", "is-active", "server-gui-ddns.service"]:
+            return "activating" if self.ddns_service_active else "inactive"
+        if argv == ["systemctl", "start", "server-gui-ddns.service"]:
+            self.assertTrue(self.ddns_service_active)
+            self.ddns_service_active = False
+            return ""
+        if argv == ["systemctl", "--no-block", "start", "server-gui-ddns.service"]:
+            # DDNSの起動時には、全回線の再接続結果がすでにディスクに保存されていること。
+            recorded = self.store.load(reconnect.MODULE)["profiles"]
+            self.assertFalse(self.ddns_service_active)
+            self.assertTrue(any(profile.get("activated_at") for profile in recorded.values()))
+            self.assertFalse(any(profile["pending"] for profile in recorded.values() if profile.get("activated_at")))
+            if self.fail_ddns_start:
+                raise RuntimeError("fixture DDNS unit failure")
             return ""
         if argv[:2] == ["systemctl", "is-active"]:
             return "active\ninactive" if self.timer_active else "inactive\ninactive"
@@ -97,6 +117,51 @@ class PppoeReconnectTests(unittest.TestCase):
         reconnect.initialize(self.config)
         self.assertEqual(len(self.activations()), 1)
         self.assertEqual(len(self.modifications()), 1)
+
+    def test_ddns_check_runs_once_after_all_successful_reconnections(self):
+        """複数のWANを移行しても、最後の再接続後に既存のDDNSサービスを一度だけ起動する。"""
+        self.profiles[OTHER] = ["yes", -1, 0, 0]
+        self.active.add(OTHER)
+        reconnect.initialize(self.config)
+        start = ["systemctl", "--no-block", "start", "server-gui-ddns.service"]
+        self.assertNotIn(start, self.calls)
+        self.assertEqual(reconnect.activate(self.config)["reconnected"], 2)
+        self.assertIn(start, self.calls)
+        self.assertGreater(self.calls.index(start), self.calls.index(self.activations()[-1]))
+        self.assertEqual(reconnect.activate(self.config)["reconnected"], 0)
+        self.assertEqual(self.calls.count(start), 1)
+
+    def test_stopped_ddns_timer_or_failed_reconnect_does_not_start_ddns(self):
+        """接続できなかったときと、管理者が定期チェックを止めたときはDDNSを起動しない。"""
+        reconnect.initialize(self.config)
+        self.fail_activate = True
+        self.assertEqual(reconnect.activate(self.config)["reconnected"], 0)
+        self.assertNotIn(["systemctl", "is-active", "server-gui-ddns.timer"], self.calls)
+        self.fail_activate = False
+        self.ddns_timer_active = False
+        self.assertEqual(reconnect.activate(self.config)["reconnected"], 1)
+        self.assertNotIn(["systemctl", "--no-block", "start", "server-gui-ddns.service"], self.calls)
+
+    def test_ddns_start_failure_reports_warning_without_reconnecting_again(self):
+        """DDNS起動に失敗しても、完了済みのPPPセッションは次回実行で張り直さない。"""
+        reconnect.initialize(self.config)
+        self.fail_ddns_start = True
+        result = reconnect.activate(self.config)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["reconnected"], 1)
+        self.assertIn("ddns_warning", result)
+        self.assertIn("fixture DDNS unit failure", result["ddns_warning"])
+        self.assertFalse(self.store.load(reconnect.MODULE)["profiles"][UUID]["pending"])
+        self.assertEqual(reconnect.activate(self.config)["reconnected"], 0)
+        self.assertEqual(len(self.activations()), 1)
+
+    def test_running_timer_check_finishes_before_requesting_a_fresh_ip(self):
+        """旧IPを照会中のoneshotを止めず、その終了後に新しいWANの照会を起動する。"""
+        reconnect.initialize(self.config)
+        self.ddns_service_active = True
+        self.assertTrue(reconnect.activate(self.config)["ok"])
+        self.assertIn(["systemctl", "start", "server-gui-ddns.service"], self.calls)
+        self.assertIn(["systemctl", "--no-block", "start", "server-gui-ddns.service"], self.calls)
 
     def test_multiple_gui_workers_change_and_schedule_once(self):
         with ThreadPoolExecutor(max_workers=2) as workers:

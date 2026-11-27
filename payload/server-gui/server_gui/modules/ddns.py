@@ -1,4 +1,4 @@
-"""Dynamic DNS update management.
+"""payload/server-gui/server_gui/modules/ddns.py - Dynamic DNS update management.
 
 Multiple providers can be registered. A systemd timer
 (`server-gui-ddns.timer`) periodically runs `/opt/server-gui/bin/ddns-check`
@@ -282,6 +282,8 @@ def update_provider(pid: str):
                 new["last_ip"] = p.get("last_ip")
                 new["last_status"] = p.get("last_status")
                 new["last_update"] = p.get("last_update")
+                if p.get("retry_pending"):
+                    new["retry_pending"] = True
                 data["providers"][i] = new
                 _consume_overwrite_pin(data, new)
                 return jsonify({"ok": True})
@@ -317,25 +319,16 @@ def check_now():
 @csrf_protect
 def force_update(pid: str):
     """Re-send the update for a single provider regardless of IP change."""
-    data = _store().load(MODULE_NAME, _default())
-    provider = next((p for p in data["providers"] if p["id"] == pid), None)
-    if not provider:
-        return jsonify({"error": "not found"}), 404
-    # Use current_ip if known; otherwise query check_url
-    ip = data.get("current_ip")
-    if not ip:
+    # 定期チェックの途中に古いIPを再登録しないよう、登録先・IPの取得と更新を直列化する。
+    with _store().transaction(MODULE_NAME, _default()) as data:
+        provider = next((p for p in data["providers"] if p["id"] == pid), None)
+        if not provider:
+            return jsonify({"error": "not found"}), 404
         try:
-            ip = _fetch_current_ip(data.get("check_url", DEFAULT_CHECK_URL))
+            ip = data.get("current_ip") or _fetch_current_ip(data.get("check_url", DEFAULT_CHECK_URL))
         except RuntimeError as e:
             return jsonify({"error": f"IP fetch failed: {e}"}), 502
-    result = _call_provider(provider, ip)
-    with _store().transaction(MODULE_NAME, _default()) as data:
-        for i, p in enumerate(data["providers"]):
-            if p["id"] == pid:
-                data["providers"][i]["last_ip"] = ip
-                data["providers"][i]["last_status"] = result["body"][:200]
-                data["providers"][i]["last_update"] = _now()
-                break
+        result = _update_provider_ip(provider, ip)
     return jsonify({"ok": result["ok"], "ip": ip, **result})
 
 
@@ -663,46 +656,53 @@ def _call_provider(provider: dict, ip: str) -> dict:
         return {"ok": False, "status": 0, "body": str(e), "url": url}
 
 
+def _update_provider_ip(provider: dict, ip: str) -> dict:
+    """既存の試行履歴を保ち、通信失敗と一時的なHTTPエラーだけを次回の再試行対象にする。"""
+    result = _call_provider(provider, ip)
+    provider["last_ip"] = ip
+    provider["last_status"] = result["body"][:200]
+    provider["last_update"] = _now()
+    status = result["status"]
+    if not result["ok"] and (status in {0, 408, 429} or 500 <= status < 600):
+        provider["retry_pending"] = True
+    else:
+        provider.pop("retry_pending", None)
+    return result
+
+
 def _check_and_update() -> dict:
     """Periodic check: fetch current IP, update providers on change.
 
     This function is invoked both by the manual /api/check endpoint and by the
     standalone systemd-driven script (see bin/server-gui-ddns).
     """
-    data = _store().load(MODULE_NAME, _default())
-    url = data.get("check_url") or DEFAULT_CHECK_URL
-    try:
-        new_ip = _fetch_current_ip(url)
-    except RuntimeError as e:
-        with _store().transaction(MODULE_NAME, _default()) as data:
+    updates: list[dict] = []
+    # 再接続・タイマー・手動チェックが重なっても、古い照会結果で新しい登録を上書きしない。
+    with _store().transaction(MODULE_NAME, _default()) as data:
+        try:
+            new_ip = _fetch_current_ip(data.get("check_url") or DEFAULT_CHECK_URL)
+        except RuntimeError as e:
             data["last_check"] = _now()
             data["last_error"] = f"check failed: {e}"
-        return {"ok": False, "error": f"check failed: {e}"}
-    if not new_ip or new_ip == "0.0.0.0":
-        with _store().transaction(MODULE_NAME, _default()) as data:
+            return {"ok": False, "error": data["last_error"]}
+        if not new_ip or new_ip == "0.0.0.0":
             data["last_check"] = _now()
             data["last_error"] = f"invalid ip from check_url: {new_ip!r}"
-        return {"ok": False, "error": f"invalid ip: {new_ip!r}"}
+            return {"ok": False, "error": f"invalid ip: {new_ip!r}"}
 
-    updates: list[dict] = []
-    with _store().transaction(MODULE_NAME, _default()) as data:
         old_ip = data.get("current_ip")
         data["current_ip"] = new_ip
         data["last_check"] = _now()
         data["last_error"] = None
-        if old_ip != new_ip:
-            for i, p in enumerate(data["providers"]):
-                if not p.get("enabled"):
-                    continue
-                result = _call_provider(p, new_ip)
-                data["providers"][i]["last_ip"] = new_ip
-                data["providers"][i]["last_status"] = result["body"][:200]
-                data["providers"][i]["last_update"] = _now()
-                updates.append({
-                    "name": p["name"], "ok": result["ok"],
-                    "status": result["status"], "body": result["body"][:200],
-                })
-        else:
+        for provider in data["providers"]:
+            if not provider.get("enabled") or (old_ip == new_ip and not provider.get("retry_pending")):
+                continue
+            result = _update_provider_ip(provider, new_ip)
+            updates.append({
+                "name": provider["name"], "ok": result["ok"],
+                "status": result["status"], "body": result["body"][:200],
+            })
+        if old_ip == new_ip and not updates:
             updates = [{"note": "IP unchanged, no updates"}]
     return {"ok": True, "ip": new_ip, "changed": old_ip != new_ip,
             "old_ip": old_ip, "updates": updates}

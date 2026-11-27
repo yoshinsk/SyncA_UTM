@@ -83,6 +83,17 @@ def _schedule(config_dir: Path) -> None:
               "--config-dir", str(config_dir)])
 
 
+def _start_ddns_check() -> None:
+    """運用中のDDNSタイマーと同じサービスに、再接続後のWAN IPを照会させる。"""
+    if _command(["systemctl", "is-active", "server-gui-ddns.timer"], check=False) != "active":
+        return
+    service = "server-gui-ddns.service"
+    if _command(["systemctl", "is-active", service], check=False) in {"active", "activating", "reloading"}:
+        # 実行中のoneshotは旧IPを取得済みかもしれない。終了を待ってから新しい照会を予約する。
+        _command(["systemctl", "start", service], check=False, timeout=90)
+    _command(["systemctl", "--no-block", "start", service])
+
+
 def _profile_states(state: dict) -> dict:
     """不正な移行記録を上書きせず、再接続判断に使う型とUUIDを検査する。"""
     if not isinstance(state, dict):
@@ -191,7 +202,14 @@ def activate(config_dir: Path | str) -> dict:
                 errors.append(f"{uuid}: {exc}")
         state["last_errors"] = errors
         state["last_activation_at"] = _now()
-    return {"ok": not errors, "disabled": False, "reconnected": reconnected, "errors": errors}
+    result = {"ok": not errors, "disabled": False, "reconnected": reconnected, "errors": errors}
+    if reconnected:
+        # DDNSサービスもGUI初期化時に同じロックを取る。PPPの完了を保存してから一度だけ起動する。
+        try:
+            _start_ddns_check()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            result["ddns_warning"] = f"DDNSの即時チェックを起動できませんでした: {exc}"
+    return result
 
 
 def main() -> int:
