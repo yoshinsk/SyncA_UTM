@@ -1,6 +1,6 @@
 """payload/server-gui/server_gui/os_security_update.py
 
-AlmaLinux 8.10/9.8の安定版セキュリティRPMを計画・準備・検査・適用する。
+AlmaLinux 8.10・9.8・9.9の安定版セキュリティRPMを計画・準備・検査・適用する。
 EL8のplatform-python 3.6でも動作する。GUI更新時の自動RPM適用や再起動はしない。
 """
 import argparse
@@ -20,11 +20,23 @@ STABLE_REPOS = {'baseos', 'appstream', 'extras', 'powertools', 'crb'}
 SERVICES = ('NetworkManager', 'firewalld', 'sshd', 'nginx', 'server-gui', 'dnsmasq', 'strongswan')
 MAX_AGE = 24 * 3600
 GIB = 1024 ** 3
-# AlmaLinux公式 https://almalinux.org/ja/security/ の主鍵fingerprint。
+# 署名鍵はOSのメジャー系列で共通。鍵ファイルと許可する公式主鍵を対にする。
+# https://almalinux.org/ja/security/
 OFFICIAL_KEYS = {
-    '8.10': {'5E9B8F5617B5066CE92057C3488FCF7C3ABB34F8', 'BC5EDDCADF502C077F1582882AE81E8ACED7258B'},
-    '9.8': {'BF18AC2876178908D6E71267D36CB86CB86B3716'},
+    '8': ('RPM-GPG-KEY-AlmaLinux', {'5E9B8F5617B5066CE92057C3488FCF7C3ABB34F8',
+                                    'BC5EDDCADF502C077F1582882AE81E8ACED7258B'}),
+    '9': ('RPM-GPG-KEY-AlmaLinux-9', {'BF18AC2876178908D6E71267D36CB86CB86B3716'}),
 }
+# 対応OSと標準カーネルの修正下限。9.9の根拠はAlmaLinux勧告 ALSA-2026:97873。
+FIXED_KERNEL_MINIMUM = {
+    '8.10': ('4.18.0', '553.182.1.el8_10'),
+    '9.8': ('5.14.0', '687.64.1.el9_8'),
+    '9.9': ('5.14.0', '741.20.1.el9_9'),
+}
+STANDARD_KERNEL = re.compile(
+    r'(?P<version>\d+\.\d+\.\d+)-'
+    r'(?P<release>\d+(?:\.\d+)*\.el(?P<major>\d+)_(?P<minor>\d+)(?:\.alma(?:\.\d+)*)?)'
+    r'\.(?:x86_64|aarch64|ppc64le|s390x)')
 
 
 def command(argv, check=True, timeout=30, cwd=None):
@@ -67,8 +79,8 @@ def release():
     data = dict(line.strip().split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()
                 if '=' in line and not line.startswith('#'))
     data = {key: value.strip('"') for key, value in data.items()}
-    if data.get('ID') != 'almalinux' or data.get('VERSION_ID') not in ('8.10', '9.8'):
-        raise RuntimeError('対応OSはAlmaLinux 8.10と9.8です')
+    if data.get('ID') != 'almalinux' or data.get('VERSION_ID') not in FIXED_KERNEL_MINIMUM:
+        raise RuntimeError('対応OSはAlmaLinux ' + '・'.join(sorted(FIXED_KERNEL_MINIMUM)) + 'です')
     return data['VERSION_ID']
 
 
@@ -88,8 +100,8 @@ def rpmdb_hash(base):
 
 def keyring(job):
     """公式主鍵を固定fingerprintで照合し、準備・検査用の隔離RPM鍵DBへ登録する。"""
-    version = release()
-    key = Path('/etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux' + ('-9' if version == '9.8' else ''))
+    filename, allowed_fingerprints = OFFICIAL_KEYS[release().split('.')[0]]
+    key = Path('/etc/pki/rpm-gpg') / filename
     home = job / 'gpg-inspect'; home.mkdir(mode=0o700, exist_ok=True)
     output = command(['gpg', '--batch', '--no-options', '--homedir', str(home),
                       '--with-colons', '--show-keys', str(key)]).stdout
@@ -101,7 +113,7 @@ def keyring(job):
         elif fields[0] == 'sub': primary = False
         elif fields[0] == 'fpr' and primary:
             fingerprints.add(fields[9].upper()); primary = False
-    if not fingerprints or not fingerprints.issubset(OFFICIAL_KEYS[version]):
+    if not fingerprints or not fingerprints.issubset(allowed_fingerprints):
         raise RuntimeError('AlmaLinux公式署名鍵のfingerprintが一致しません')
     database = job / 'keydb'; database.mkdir(mode=0o700, exist_ok=True)
     command(['rpmkeys', '--dbpath', str(database), '--import', str(key)])
@@ -187,19 +199,22 @@ def impact(rows):
     return {key: value for key, value in affected.items() if value}
 
 
-FIXED_KERNEL_MINIMUM = {'8.10': ('4.18.0', '553.182.1.el8_10'),
-                        '9.8': ('5.14.0', '687.64.1.el9_8')}
-
-
-def _fixed_kernel(version, kernel):
-    """AlmaLinux本番リポジトリで修正済みと公表された版以上かを判定する。"""
+def _fixed_kernel(version, kernel, running=False):
+    """標準カーネル自身の系列に対応する公式勧告の下限とRPMの版を比較する。"""
     import rpm
 
-    value = kernel.rsplit('.', 1)[0].split('-', 1)
-    minimum = FIXED_KERNEL_MINIMUM[version]
-    vendor_suffix = '.el8_10' if version == '8.10' else '.el9_8'
-    return (len(value) == 2 and value[0] == minimum[0] and vendor_suffix in value[1] and
-            rpm.labelCompare(('0', value[0], value[1]), ('0',) + minimum) >= 0)
+    match = STANDARD_KERNEL.fullmatch(kernel)
+    if not match:
+        return False
+    major, minor = version.split('.')
+    if match['major'] != major:
+        return False
+    # 更新直後は旧系列のカーネルで稼働し得る。更新候補の選定時には退避用の旧系列を除く。
+    if not running and int(match['minor']) < int(minor):
+        return False
+    minimum = FIXED_KERNEL_MINIMUM.get(match['major'] + '.' + match['minor'])
+    return (minimum is not None and match['version'] == minimum[0] and
+            rpm.labelCompare(('0', match['version'], match['release']), ('0',) + minimum) >= 0)
 
 
 def kernel_state(version):
@@ -208,7 +223,7 @@ def kernel_state(version):
     installed = command(['rpm', '-q', '--qf', '%{VERSION}-%{RELEASE}.%{ARCH}\n',
                          'kernel-core'], check=False)
     return {'running_kernel': current,
-            'cve_2026_98432_running_fixed': bool(_fixed_kernel(version, current)),
+            'cve_2026_98432_running_fixed': _fixed_kernel(version, current, running=True),
             'cve_2026_98432_installed_fixed': any(_fixed_kernel(version, line)
                                                   for line in installed.stdout.splitlines()),
             'cve_2026_98432_minimum': '-'.join(FIXED_KERNEL_MINIMUM[version])}

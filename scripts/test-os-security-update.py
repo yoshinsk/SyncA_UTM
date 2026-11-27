@@ -31,6 +31,28 @@ class UpdateTests(unittest.TestCase):
         self.assertNotIn('elrepo', module.STABLE_REPOS)
         self.assertNotIn('epel', module.STABLE_REPOS)
 
+    def test_supported_almalinux_releases(self):
+        """os-releaseのIDとマイナーバージョンを両方確認する。"""
+        for distro, version, supported in (
+                ('almalinux', '8.10', True), ('almalinux', '9.8', True),
+                ('almalinux', '9.9', True), ('almalinux', '9.10', False),
+                ('almalinux', '10.0', False), ('rocky', '9.9', False)):
+            with self.subTest(distro=distro, version=version), patch.object(
+                    Path, 'read_text', return_value='ID="{0}"\nVERSION_ID="{1}"\n'.format(distro, version)):
+                if supported:
+                    self.assertEqual(module.release(), version)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        module.release()
+
+    def test_old_plan_is_refused_after_minor_release_change(self):
+        """外部のDNF更新で9.9になった後は、保存済みの9.8計画を再利用できない。"""
+        plan_id = 'a' * 32
+        module.write_json(self.root / plan_id / 'plan.json', {'created_at': time.time(), 'os': '9.8'})
+        with patch.object(module, 'release', return_value='9.9'):
+            with self.assertRaisesRegex(RuntimeError, 'OSの変更'):
+                module.checked_plan(plan_id)
+
     def test_replace_previous_version_is_allowed(self):
         base = SimpleNamespace(transaction=SimpleNamespace(install_set=[pkg('curl', '2-1')], remove_set=[pkg('curl')]))
         self.assertEqual(module.validate_transaction(base)[0]['evr'], '2-1')
@@ -149,6 +171,30 @@ class UpdateTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):module.keyring(self.root)
             self.assertEqual(run.call_count,1)
 
+    def test_keyring_selects_only_the_signing_key_of_the_os_major(self):
+        """公式主鍵で隔離DBへ取り込み、別系列の正規鍵でも取り込み前に拒否する。"""
+        el8_key = '5E9B8F5617B5066CE92057C3488FCF7C3ABB34F8'
+        el9_key = 'BF18AC2876178908D6E71267D36CB86CB86B3716'
+        for version, filename, fingerprint, allowed in (
+                ('8.10', 'RPM-GPG-KEY-AlmaLinux', el8_key, True),
+                ('9.8', 'RPM-GPG-KEY-AlmaLinux-9', el9_key, True),
+                ('9.9', 'RPM-GPG-KEY-AlmaLinux-9', el9_key, True),
+                ('9.9', 'RPM-GPG-KEY-AlmaLinux-9', el8_key, False)):
+            output = 'pub::::::::::\nfpr:::::::::{0}:\n'.format(fingerprint)
+            with self.subTest(version=version, allowed=allowed), patch.object(
+                    module, 'release', return_value=version), patch.object(
+                    module, 'command', return_value=SimpleNamespace(stdout=output)) as run:
+                if allowed:
+                    key, database = module.keyring(self.root)
+                    self.assertEqual(key.name, filename)
+                    run.assert_called_with(['rpmkeys', '--dbpath', str(database), '--import', str(key)])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'fingerprint'):
+                        module.keyring(self.root)
+                    self.assertEqual(run.call_count, 1)
+                (inspect_argv,), _ = run.call_args_list[0]
+                self.assertEqual(Path(inspect_argv[-1]).name, filename)
+
     def test_unsigned_rpm_is_rejected_even_with_success_exit_code(self):
         with patch.object(module,'command',return_value=SimpleNamespace(stdout='Header SHA256 digest: OK\nPayload SHA256 digest: OK')):
             with self.assertRaises(RuntimeError):module.verify_signed_rpm(self.root/'unsigned.rpm',self.root/'keydb')
@@ -180,18 +226,20 @@ class UpdateTests(unittest.TestCase):
             if transaction_fail:
                 with self.assertRaises(RuntimeError):module.apply_update('a'*32,True,True,reboot_after)
             else:module.apply_update('a'*32,True,True,reboot_after)
-        return module.read_json(self.root/'state.json'),command.call_args_list
+        # EL8のPython 3.6でもコマンド引数を取り出せるよう、呼び出し記録をタプルとして読む。
+        commands = [argv for (argv,), _ in command.call_args_list]
+        return module.read_json(self.root/'state.json'), commands
 
     def test_apply_displays_reboot_message_without_reboot_command(self):
         result,calls=self.exercise_apply()
         self.assertEqual(result['phase'],'applied');self.assertTrue(result['reboot_required'])
         self.assertIn('OSを再起動',result['message'])
-        self.assertFalse(any(call.args[0][0] in ('systemd-run','reboot','shutdown') for call in calls))
+        self.assertFalse(any(argv[0] in ('systemd-run','reboot','shutdown') for argv in calls))
 
     def test_successful_apply_can_schedule_reboot_after_30_seconds(self):
         result,calls=self.exercise_apply(reboot_after=True)
         self.assertEqual(result['phase'],'reboot_scheduled');self.assertTrue(result['reboot_pending'])
-        schedules=[call.args[0] for call in calls if call.args[0][0]=='systemd-run']
+        schedules = [argv for argv in calls if argv[0] == 'systemd-run']
         self.assertEqual(len(schedules),1);self.assertIn('--on-active=30s',schedules[0])
         self.assertIn('reboot',schedules[0]);self.assertIn('--plan-id',schedules[0])
         self.assertNotIn('/usr/bin/systemctl',schedules[0])
@@ -201,12 +249,12 @@ class UpdateTests(unittest.TestCase):
     def test_health_issue_prevents_reboot(self):
         result,calls=self.exercise_apply(reboot_after=True,issues=['sshd unavailable'])
         self.assertEqual(result['phase'],'attention')
-        self.assertFalse(any(call.args[0][0]=='systemd-run' for call in calls))
+        self.assertFalse(any(argv[0] == 'systemd-run' for argv in calls))
 
     def test_transaction_failure_prevents_reboot(self):
         result,calls=self.exercise_apply(reboot_after=True,transaction_fail=True)
         self.assertEqual(result['phase'],'applying')
-        self.assertFalse(any(call.args[0][0]=='systemd-run' for call in calls))
+        self.assertFalse(any(argv[0] == 'systemd-run' for argv in calls))
         self.assertFalse((self.root/'last-apply.json').exists())
 
     def test_timer_failure_does_not_misreport_rpm_update_as_failed(self):
@@ -264,10 +312,49 @@ class UpdateTests(unittest.TestCase):
             self.assertFalse(module.kernel_state('9.8')['cve_2026_98432_running_fixed'])
 
     def test_official_kernel_at_or_above_minimum_is_reported_fixed(self):
-        with patch.dict(sys.modules,{'rpm':SimpleNamespace(labelCompare=lambda a,b:0)}), \
-                patch.object(module.os,'uname',return_value=SimpleNamespace(release='5.14.0-687.64.1.el9_8.x86_64'),create=True), \
-                patch.object(module,'command',return_value=SimpleNamespace(stdout='5.14.0-687.64.1.el9_8.x86_64')):
-            self.assertTrue(module.kernel_state('9.8')['cve_2026_98432_running_fixed'])
+        """8.10と9.8でも、公式下限の直前と下限に達した稼働版を区別する。"""
+        rpm = SimpleNamespace(labelCompare=lambda a, b: (a > b) - (a < b))
+        for version, older, minimum in (
+                ('8.10', '4.18.0-553.180.1.el8_10', '4.18.0-553.182.1.el8_10'),
+                ('9.8', '5.14.0-687.61.1.el9_8', '5.14.0-687.64.1.el9_8')):
+            with self.subTest(version=version), patch.dict(sys.modules, {'rpm': rpm}):
+                self.assertFalse(module._fixed_kernel(version, older + '.x86_64'))
+                self.assertTrue(module._fixed_kernel(version, minimum + '.x86_64'))
+
+    def test_el99_kernel_boundary_and_reboot_state(self):
+        """9.9の修正前・下限・GAと、旧カーネルを起動中の状態を区別する。"""
+        minimum = '5.14.0-741.20.1.el9_9'
+        installed = minimum + '.x86_64'
+        # この表の同一系列のビルド番号は桁数が等しい。実RPMでの境界判定も隔離環境で照合する。
+        rpm = SimpleNamespace(labelCompare=lambda a, b: (a > b) - (a < b))
+        for running, fixed in (
+                ('5.14.0-741.14.1.el9_9', False), (minimum, True),
+                ('5.14.0-741.22.1.el9_9', True), ('5.14.0-687.64.1.el9_8', True),
+                ('5.14.0-687.61.1.el9_8', False), ('5.14.0-741.27.1.el9_90', False),
+                ('5.14.0-741.27.1.el9_9.custom', False), ('6.6.1-1.elrepo', False)):
+            with self.subTest(running=running), patch.dict(sys.modules, {'rpm': rpm}), patch.object(
+                    module.os, 'uname', return_value=SimpleNamespace(release=running + '.x86_64'), create=True), \
+                    patch.object(module, 'command', return_value=SimpleNamespace(stdout=installed)):
+                state = module.kernel_state('9.9')
+                self.assertEqual(state['cve_2026_98432_minimum'], minimum)
+                self.assertEqual(state['cve_2026_98432_running_fixed'], fixed)
+                self.assertTrue(state['cve_2026_98432_installed_fixed'])
+
+    def test_el99_plan_adds_fixed_kernel_even_when_an_el98_kernel_is_retained(self):
+        """9.8の退避用カーネルや9.9の修正前ビルドで、9.9修正版の選定を打ち切らない。"""
+        retained = pkg('kernel', '5.14.0-687.66.2.el9_8')
+        old = pkg('kernel', '5.14.0-741.14.1.el9_9')
+        fixed = pkg('kernel', '5.14.0-741.20.1.el9_9')
+        other_repo = pkg('kernel', '5.14.0-741.27.1.el9_9', repo='almalinux-testing')
+        base = Mock()
+        query = base.sack.query.return_value
+        query.installed.return_value.filter.return_value = [retained, old]
+        query.available.return_value.filter.return_value = [old, fixed, other_repo]
+        rpm = SimpleNamespace(labelCompare=lambda a, b: (a > b) - (a < b))
+        with patch.dict(sys.modules, {'rpm': rpm}), patch.object(
+                module.os, 'uname', return_value=SimpleNamespace(machine='x86_64'), create=True):
+            module.mark_fixed_kernel(base, '9.9')
+        base.package_install.assert_called_once_with(fixed)
 
     def test_unadvised_official_kernel_is_added_to_security_plan(self):
         old=pkg('kernel','5.14.0-687.61.1.el9_8')
