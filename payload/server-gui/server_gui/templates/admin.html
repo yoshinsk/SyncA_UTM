@@ -143,7 +143,7 @@
         <span class="text-secondary small">URL が設定されている場合、1 日 1 回 systemd timer で更新を確認</span>
     </div>
     <div class="card-body">
-        <p class="alert alert-warning small">自動接続が有効なPPPoE回線で切断監視が未設定の場合、初回のGUI更新後に一度再接続します。WAN通信が一時中断するため、保守時間に更新してください。対策済みの回線は再接続しません。</p>
+        <p class="alert alert-warning small">自動接続が有効なPPPoE回線で切断監視が未設定の場合、初回のGUI更新後に一度再接続します。WAN通信が一時中断するため、保守時間に更新してください。対策済みの回線は再接続しません。DDNSの定期チェックが動作中なら、再接続直後に新しいIPを確認します。DDNS名で管理している場合は、同じ名前で管理画面を開き直してからネットワーク設定を変更してください。</p>
         <div class="row g-2 align-items-end">
             <div class="col-lg-7 col-md-12">
                 <label class="form-label small mb-1 d-flex align-items-baseline justify-content-between gap-2">
@@ -476,7 +476,7 @@ async function applyUpdate() {
         '・/opt/server-gui/server_gui を新しいファイルに置換\n' +
         '・既存ディレクトリは server_gui.old.<timestamp> として保持\n' +
         '・適用後 systemd で本サービスを再起動\n' +
-        '・接続が一時的に切れます (10 秒ほど待って再読込)'
+        '・管理画面が一時切断されます。DDNS経由の場合は、PPPoE再接続後に同じ名前で管理画面を開き直してください。'
     )) return;
     const btn = document.getElementById('apply-btn');
     btn.disabled = true;
